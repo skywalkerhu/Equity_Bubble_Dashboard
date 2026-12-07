@@ -161,9 +161,37 @@ def calculate_hp_zscore(series, lambda_val=14400, window=120):
 # attempt per ticker, spaced out, and fall back to last-known-good on a miss.
 PE_REQUEST_SPACING = 0.0 if FAST_LOCAL else 2.0
 
+# Yahoo derives an ETF's trailingPE as price / epsTrailingTwelveMonths. When
+# that EPS is wrong the quotient is arbitrarily wrong and nothing upstream
+# flags it: "pe > 0" happily accepts it. Observed 2026-12-06: EWZ reported
+# epsTrailingTwelveMonths = 130.26 against a NAV of 31.16, i.e. a P/E of 0.239
+# and a 418% earnings yield on the dashboard. No broad country index has ever
+# traded outside the band below, so a value outside it is vendor error, not a
+# market. The band is deliberately wide: it must still admit genuine deep value
+# (Russia ~3x, Korea ~7x) and genuine bubbles (Japan 1990 ~60x, NDX 2000 ~100x).
+PE_MIN, PE_MAX = 2.0, 150.0
+
+# Alternate ETFs covering the same market, tried in order when the primary's
+# P/E fails the band. Each entry is (ticker, display name) — the name must not
+# claim the primary's index, since a substitute usually tracks a different one.
+# Verified 2026-12-07: FLBR reported 9.06x with internally consistent EPS 2.14
+# / NAV 19.43 while EWZ was broken.
+PE_FALLBACKS = {
+    'EWZ': [('FLBR', 'Brazil (FTSE)')],
+}
+
+def plausible_pe(pe):
+    """True only if pe is a number inside the band a real country index occupies."""
+    try:
+        return pe is not None and PE_MIN <= float(pe) <= PE_MAX
+    except (TypeError, ValueError):
+        return False
+
 def fetch_trailing_pe(ticker):
-    """Returns a positive trailingPE, or None if Yahoo didn't supply one.
-    Single attempt by design — see PE_REQUEST_SPACING above."""
+    """Returns a positive trailingPE as reported, or None if Yahoo didn't supply
+    one. Deliberately does NOT apply the plausibility band — the caller needs
+    the offending number so it can be logged. Single attempt by design, see
+    PE_REQUEST_SPACING above."""
     try:
         # Do NOT pass a custom requests.Session here: yfinance 1.8.0 does its
         # own cookie/crumb auth handshake, and overriding the session makes
@@ -174,6 +202,26 @@ def fetch_trailing_pe(ticker):
     except Exception as e:
         log(f"      {ticker}: fetch error — {type(e).__name__}: {str(e)[:80]}")
         return None
+
+def resolve_country_pe(ticker, name):
+    """Resolves one country slot to a plausible P/E.
+
+    Tries the primary ticker, then any configured alternate, skipping values
+    that fail the band. Returns (pe, key, display_name, rejections), where key
+    is the ticker that actually supplied the number and rejections lists the
+    (ticker, bad_pe) pairs that were thrown away."""
+    candidates = [(ticker, name)] + PE_FALLBACKS.get(ticker, [])
+    rejections = []
+    for idx, (candidate, label) in enumerate(candidates):
+        if idx and PE_REQUEST_SPACING:
+            time.sleep(PE_REQUEST_SPACING)   # space the fallback request too
+        pe = fetch_trailing_pe(candidate)
+        if pe is None:
+            continue
+        if plausible_pe(pe):
+            return pe, candidate, label, rejections
+        rejections.append((candidate, pe))
+    return None, None, None, rejections
 
 def fetch_global_valuations():
     """Fetches current P/E metadata. Merges with existing file so a rate-limited
@@ -208,22 +256,84 @@ def fetch_global_valuations():
 
     pe_live = 0
     total = len(indices)
+    rejected, substituted, cleared = [], [], []
+    resolved_key = {}
     for i, (ticker, name) in enumerate(indices.items(), 1):
         t0 = time.perf_counter()
-        pe = fetch_trailing_pe(ticker)
+        pe, key, label, rejections = resolve_country_pe(ticker, name)
         elapsed = time.perf_counter() - t0
-        if pe:
-            valuations[ticker] = {'name': name, 'pe': pe, 'yield': (1 / pe) * 100}
+
+        for bad_ticker, bad_pe in rejections:
+            rejected.append(f"{bad_ticker} {bad_pe:.3f}x")
+            log(f"      ({i}/{total}) {ticker:5} REJECTED {bad_ticker} P/E {bad_pe:.4f} "
+                f"— outside {PE_MIN:g}-{PE_MAX:g}x, bad vendor data")
+
+        if pe is not None:
+            valuations[key] = {'name': label, 'pe': pe,
+                               'yield': (1 / pe) * 100, 'source': key}
             pe_live += 1
-            log(f"      ({i}/{total}) {ticker:5} P/E {pe:7.2f}  {elapsed:5.2f}s")
+            via = '' if key == ticker else f" (via {key})"
+            log(f"      ({i}/{total}) {ticker:5} P/E {pe:7.2f}{via}  {elapsed:5.2f}s")
+            if key != ticker:
+                substituted.append(f"{ticker}->{key}")
         else:
-            valuations.setdefault(ticker, {'name': name, 'pe': None, 'yield': None})
-            log(f"      ({i}/{total}) {ticker:5} no data — keeping last known value  {elapsed:5.2f}s")
+            # Keep a cached value ONLY if the cached value is itself plausible.
+            # This is the half that matters: a bad P/E already written to disk
+            # would otherwise survive every future run, because the old
+            # setdefault() preserved whatever was there. EWZ's 0.239 would have
+            # sat on the dashboard forever even once the band rejected the fresh
+            # value. A poisoned cache must be cleared to None, which app.py
+            # already renders as "N/A".
+            key = ticker
+            prev = valuations.get(ticker)
+            if prev and plausible_pe(prev.get('pe')):
+                prev['name'] = name
+                log(f"      ({i}/{total}) {ticker:5} no data — keeping cached "
+                    f"P/E {float(prev['pe']):.2f}  {elapsed:5.2f}s")
+            else:
+                if prev and prev.get('pe') is not None:
+                    cleared.append(f"{ticker} {float(prev['pe']):.3f}x")
+                    log(f"      ({i}/{total}) {ticker:5} CLEARING implausible cached "
+                        f"P/E {float(prev['pe']):.4f} — will show N/A  {elapsed:5.2f}s")
+                else:
+                    log(f"      ({i}/{total}) {ticker:5} no data, no usable cache "
+                        f"— N/A  {elapsed:5.2f}s")
+                valuations[ticker] = {'name': name, 'pe': None,
+                                      'yield': None, 'source': None}
+
+        resolved_key[ticker] = key
         # Space out requests to stay under Yahoo's rate limit. Skip after the last.
         if i < total and PE_REQUEST_SPACING:
             time.sleep(PE_REQUEST_SPACING)
 
+    # Drop the keys of candidates a country is no longer sourced from, so the
+    # grid never shows two tiles for one market. Self-healing in both
+    # directions: if EWZ's data is fixed later, FLBR's tile disappears.
+    for ticker, name in indices.items():
+        for candidate, _ in [(ticker, name)] + PE_FALLBACKS.get(ticker, []):
+            if candidate != resolved_key.get(ticker):
+                valuations.pop(candidate, None)
+
+    # Rebuild in a stable display order so a fallback swap doesn't reshuffle
+    # the metric grid: benchmark first, then the countries as declared above.
+    ordered = {}
+    if 'US3Y' in valuations:
+        ordered['US3Y'] = valuations['US3Y']
+    for ticker in indices:
+        key = resolved_key.get(ticker, ticker)
+        if key in valuations:
+            ordered[key] = valuations[key]
+    for k, v in valuations.items():        # never silently drop anything else
+        ordered.setdefault(k, v)
+    valuations = ordered
+
     log(f"✅ Valuations: {pe_live}/{total} P/Es live this run.")
+    if rejected:
+        log(f"   ⚠️ Rejected as implausible: {', '.join(rejected)}")
+    if substituted:
+        log(f"   ↪️ Sourced from fallback ticker: {', '.join(substituted)}")
+    if cleared:
+        log(f"   🧹 Cleared poisoned cache: {', '.join(cleared)}")
     if pe_live == 0:
         log("   ⚠️ ZERO live P/Es — almost certainly Yahoo rate-limiting this IP.")
         log("      Wait ~15-30 min before retrying; the dashboard is showing cached values.")
