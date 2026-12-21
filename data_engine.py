@@ -188,6 +188,36 @@ PE_FALLBACKS = {
     'EWZ': [('FLBR', 'Brazil (FTSE)')],
 }
 
+def update_meta(**fields):
+    """Merges fields into data/meta.json, keeping whatever is already there.
+
+    Written as a merge rather than a rewrite because the stages write to it at
+    different points: valuations records generated_at early, the Baa stage
+    records its last observation date at the end."""
+    path = 'data/meta.json'
+    meta = {}
+    if os.path.exists(path):
+        try:
+            with open(path, 'r') as f:
+                meta = json.load(f)
+        except Exception:
+            meta = {}          # unreadable meta is replaced, never fatal
+    meta.update(fields)
+    os.makedirs('data', exist_ok=True)
+    with open(path, 'w') as f:
+        json.dump(meta, f)
+
+def last_obs_date(csv_path):
+    """Last dated row actually present in a CSV, or None. Read back from the
+    file rather than taken from the fetch, so the value describes what the
+    dashboard will really load — including when a fetch failed and the previous
+    file was kept."""
+    try:
+        df = pd.read_csv(csv_path, index_col=0, parse_dates=True).dropna()
+        return df.index[-1].date().isoformat() if len(df) else None
+    except Exception:
+        return None
+
 def plausible_pe(pe):
     """True only if pe is a number inside the band a real country index occupies."""
     try:
@@ -351,8 +381,7 @@ def fetch_global_valuations():
         json.dump(valuations, f)
 
     # Timestamp for the dashboard, in its own file so valuations.json is unchanged.
-    with open('data/meta.json', 'w') as f:
-        json.dump({'generated_at': datetime.now(timezone.utc).isoformat(timespec='seconds')}, f)
+    update_meta(generated_at=datetime.now(timezone.utc).isoformat(timespec='seconds'))
 
 def process_data():
     start_date = '1970-01-01'
@@ -437,6 +466,13 @@ def fetch_baa_spread(start_date):
         else:
             log(f"⚠️ BAAFF fetch failed ({e}) — and no usable cached file to "
                 f"fall back on, so the credit-stress charts will be blank.")
+
+    # Record the last observation the file actually holds, success or failure.
+    # This is what lets the dashboard flag "quietly going stale": a kept file
+    # looks identical to a fresh one until you check how old its newest row is.
+    asof = last_obs_date(baa_path)
+    update_meta(baa_asof=asof)
+    log(f"      Baa last observation on disk: {asof}")
 
 if __name__ == "__main__":
     process_data()

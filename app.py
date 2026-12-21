@@ -4,16 +4,22 @@ import plotly.express as px
 import plotly.graph_objects as go
 import os
 import json
+from datetime import datetime, timezone, date
 
 st.set_page_config(page_title="Global Equity Market Value Monitor", layout="wide")
 
 st.title("Global Equity Market Value Monitor")
 st.markdown(r"Tracking $\ge 2\sigma$ deviations for market tops, cyclical asset bubbles, and structural liquidity flows.")
 
+_meta = {}
 if os.path.exists('data/meta.json'):
-    with open('data/meta.json', 'r') as f:
-        _ts = json.load(f)['generated_at']
-    st.caption(f"Data last updated: {_ts.replace('T', ' ')[:16]} UTC")
+    try:
+        with open('data/meta.json', 'r') as f:
+            _meta = json.load(f)
+    except Exception:
+        _meta = {}
+if _meta.get('generated_at'):
+    st.caption(f"Data last updated: {_meta['generated_at'].replace('T', ' ')[:16]} UTC")
 
 # Moving heavy calculations into the cache prevents Out-Of-Memory (OOM) crashes on reload.
 @st.cache_data(ttl=3600)
@@ -122,7 +128,31 @@ if not df_monthly.empty:
     st.header("3. Credit Stress")
 
     st.subheader("Moody's Baa Corporate Bond Spread (10-Yr Z-Score)")
-    if not df_baa.empty and 'BAA_ZScore' in df_baa.columns:
+
+    # BAAFF is daily, but it skips weekends and holidays and FRED publishes it
+    # a couple of business days late. A long weekend plus that lag is already
+    # ~5 days of legitimate age, and a holiday week is longer — so the alarm
+    # sits at 8 days. Tight enough to catch a broken fetch within a run or two,
+    # loose enough that it never cries wolf over Christmas.
+    _baa_asof = _meta.get('baa_asof')
+    if _baa_asof:
+        try:
+            _age = (datetime.now(timezone.utc).date() - date.fromisoformat(_baa_asof)).days
+            _line = f"BAAFF last observation: {_baa_asof} ({_age}d old)"
+            if _age > 8:
+                st.error(f"⚠️ STALE — {_line}. The FRED fetch has been failing; "
+                         "the charts below are last-known-good, not current.")
+            else:
+                st.caption(_line)
+        except ValueError:
+            pass
+    elif not df_baa.empty:
+        st.caption("BAAFF last observation: unknown (run the data engine to record it)")
+
+    if df_baa.empty or 'BAA_ZScore' not in df_baa.columns:
+        st.error("⚠️ No Baa spread data on disk — the FRED fetch failed and "
+                 "there was no cached file to fall back on.")
+    else:
         fig_baa = go.Figure()
         fig_baa.add_trace(go.Scatter(x=df_baa.index, y=df_baa['BAA_ZScore'], mode='lines', name='Baa Spread Z-Score', line=dict(color='darkred')))
         fig_baa.add_hline(y=0, line_dash="dash", line_color="gray", annotation_text="Historical Mean (0)")
