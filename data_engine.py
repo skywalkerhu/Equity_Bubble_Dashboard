@@ -56,11 +56,19 @@ def with_timeout(fn, timeout, *args, **kwargs):
         raise box['error']
     return box['value']
 
+# FRED serves a long daily history slowly, and a flat 20s bound was clipping
+# every request that starts at 1970. Observed in the 2026-12-19 run: BAAFF,
+# MEHOINUSA672N and CSUSHPINSA all died with "DataReader exceeded 20s", while
+# DGS3 — which asks for 10 days — went through fine. So the bound is split:
+# short requests still fail fast, long histories get room to finish.
+FRED_TIMEOUT_LONG = 90
+FRED_TIMEOUT_SHORT = 20
+
 def get_fred_data(series_id, start_date, freq='MS'):
     """Fetches macroeconomic data from FRED and resamples to the specified frequency."""
     try:
         start_dt = pd.to_datetime(start_date)
-        df = with_timeout(web.DataReader, 20, series_id, 'fred', start_dt)
+        df = with_timeout(web.DataReader, FRED_TIMEOUT_LONG, series_id, 'fred', start_dt)
         return df.resample(freq).first()
     except Exception as e:
         log(f"   ⚠️ Error fetching {series_id}: {e}. Skipping...")
@@ -245,7 +253,7 @@ def fetch_global_valuations():
 
     log("[1/4] Valuations: fetching 3Y Treasury from FRED...")
     try:
-        treasury_df = with_timeout(web.DataReader, 20, 'DGS3', 'fred', pd.Timestamp.now() - pd.DateOffset(days=10))
+        treasury_df = with_timeout(web.DataReader, FRED_TIMEOUT_SHORT, 'DGS3', 'fred', pd.Timestamp.now() - pd.DateOffset(days=10))
         treasury_clean = treasury_df.dropna()
         treasury_3y = float(treasury_clean.iloc[-1, 0])
         valuations['US3Y'] = {'name': '3-Yr US Treasury', 'pe': None, 'yield': treasury_3y}
@@ -401,18 +409,34 @@ def process_data():
     fetch_equity_issuance_data()
 
     # --- 3. STANDALONE BAA SPREAD ENGINE (DAILY) ---
-    log("[4/4] Baa spread: downloading BAAFF from FRED...")
-    try:
-        start_dt = pd.to_datetime(start_date)
-        baa_df = with_timeout(web.DataReader, 20, 'BAAFF', 'fred', start_dt)
-        baa_df.dropna(inplace=True)
-        baa_df.to_csv('data/baa_spread.csv')
-        log(f"✅ Baa spread written: {len(baa_df)} daily obs through {baa_df.index[-1].date()}")
-    except Exception as e:
-        log(f"⚠️ Error fetching BAAFF: {e}")
-        pd.DataFrame(columns=['BAAFF']).to_csv('data/baa_spread.csv')
+    fetch_baa_spread(start_date)
 
     log("Done.")
+
+def fetch_baa_spread(start_date):
+    """Downloads the Moody's Baa-minus-fed-funds spread and writes
+    data/baa_spread.csv. On any failure the existing file is left untouched."""
+    log("[4/4] Baa spread: downloading BAAFF from FRED...")
+    baa_path = 'data/baa_spread.csv'
+    try:
+        start_dt = pd.to_datetime(start_date)
+        baa_df = with_timeout(web.DataReader, FRED_TIMEOUT_LONG, 'BAAFF', 'fred', start_dt)
+        baa_df.dropna(inplace=True)
+        if baa_df.empty:
+            raise ValueError('FRED returned no usable rows for BAAFF')
+        baa_df.to_csv(baa_path)
+        log(f"✅ Baa spread written: {len(baa_df)} daily obs through {baa_df.index[-1].date()}")
+    except Exception as e:
+        # NEVER overwrite with an empty frame on failure. The old code wrote
+        # pd.DataFrame(columns=['BAAFF']) right here, so the 2026-12-19 timeout
+        # destroyed 10,000+ rows of history and section 3 of the dashboard
+        # vanished — and every run after that re-destroyed it. Keep
+        # last-known-good instead, exactly as fetch_equity_issuance_data does.
+        if os.path.exists(baa_path) and os.path.getsize(baa_path) > 1000:
+            log(f"⚠️ BAAFF fetch failed ({e}). Keeping existing file untouched.")
+        else:
+            log(f"⚠️ BAAFF fetch failed ({e}) — and no usable cached file to "
+                f"fall back on, so the credit-stress charts will be blank.")
 
 if __name__ == "__main__":
     process_data()
